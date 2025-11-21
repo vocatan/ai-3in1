@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Lab 5: RAG-Enhanced Weather Agent
+Lab 5: RAG-Enhanced Weather Agent (v2 with LLM Summary)
 ────────────────────────────────────────────────────────────────────
 A Retrieval-Augmented Generation (RAG) agent that combines vector search
 with MCP tool calling to provide context-aware weather information.
@@ -8,6 +8,9 @@ with MCP tool calling to provide context-aware weather information.
 Key Components
 --------------
 1. **Vector Search (ChromaDB)**
+   - Searches local "codebase" collection for office information
+   - Uses sentence transformers for semantic similarity
+   - Finds relevant context like "Paris Office, 88 Champs-Élysées, France"
 
 2. **Location Extraction (Pattern Matching + LLM)**
    - Extracts coordinates directly from text when available
@@ -24,12 +27,21 @@ Key Components
    - Validates tool responses before processing
    - Provides clear user feedback on failures
 
+5. **LLM-Enhanced Output (NEW in v2)**
+   - Uses Ollama LLM to generate friendly, context-rich summaries
+   - Includes office name, weather, and interesting city fact
+   - Produces natural language responses instead of raw data
+
+Workflow
+--------
+User query → RAG search → Location extraction → Geocoding (if needed) →
+Weather lookup via MCP → Temperature conversion → LLM summary generation
 
 Prerequisites
 -------------
 - ChromaDB populated with office data
 - MCP weather server running on localhost:8000
-- pip install sentence-transformers chromadb fastmcp
+- pip install sentence-transformers chromadb fastmcp langchain-ollama
 """
 
 # ────────────────────────── standard libs ───────────────────────────
@@ -46,6 +58,7 @@ from chromadb.config import Settings, DEFAULT_TENANT, DEFAULT_DATABASE
 from sentence_transformers import SentenceTransformer
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from langchain_ollama import ChatOllama  # NEW: for LLM summary generation
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 1.  Configuration and constants                                  ║
@@ -69,7 +82,12 @@ STOPWORDS = {"office", "hq", "center", "centre"}  # Words to exclude from city d
 # ║ 2.  Vector search helpers (ChromaDB integration)                 ║
 # ╚══════════════════════════════════════════════════════════════════╝
 def open_collection() -> chromadb.Collection:
+    """
+    Open or create the ChromaDB collection for office data.
 
+    Returns:
+        ChromaDB collection containing embedded office information
+    """
     client = chromadb.PersistentClient(
         path=str(CHROMA_PATH),
         settings=Settings(),
@@ -82,6 +100,24 @@ def open_collection() -> chromadb.Collection:
 def rag_search(query: str,
                model: SentenceTransformer,
                coll: chromadb.Collection) -> List[str]:
+    """
+    Perform semantic search on the vector database.
+
+    Args:
+        query: Natural language search query
+        model: Sentence transformer for embeddings
+        coll: ChromaDB collection to search
+
+    Returns:
+        List of top-K matching text chunks (empty if no results)
+    """
+    q_emb = model.encode(query).tolist()
+    res = coll.query(
+        query_embeddings=[q_emb],
+        n_results=TOP_K,
+        include=["documents"],
+    )
+    return res["documents"][0] if res["documents"] else []
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 3.  Location extraction helpers (pattern matching)               ║
@@ -134,6 +170,10 @@ def guess_city(texts: List[str]) -> Optional[str]:
 
 async def geocode_via_mcp(name: str, mcp_client: Client) -> Optional[Tuple[float, float]]:
     """
+    Geocode a location name using the MCP server's geocoding tool.
+
+    This delegates to the MCP server which handles retries and error handling.
+    If "City, State" format fails, automatically retries with just "City".
 
     Args:
         name: Location name to geocode (e.g., "Paris" or "Austin, TX")
@@ -144,6 +184,7 @@ async def geocode_via_mcp(name: str, mcp_client: Client) -> Optional[Tuple[float
     """
     async def _lookup(n: str, silent: bool = False):
         try:
+            result = await mcp_client.call_tool("geocode_location", {"name": n})
             geo_data = unwrap(result)
 
             if not isinstance(geo_data, dict):
@@ -212,19 +253,31 @@ async def run(prompt: str) -> None:
     """
     Execute the complete RAG + MCP workflow.
 
+    Workflow Steps:
+    1. Vector search → find relevant office information
+    2. Extract location (coordinates or city name)
+    3. Geocode city name if needed (via MCP)
+    4. Get weather data (via MCP)
+    5. Convert temperature to Fahrenheit (via MCP)
+    6. Generate friendly LLM summary with city fact (NEW in v2)
+
     Args:
-        prompt: Natural language user query about weather
+        prompt: Natural language user query about weather    
     """
     embed_model = SentenceTransformer(EMBED_MODEL_NAME)
     coll        = open_collection()
 
+    # ── Step 1: Vector search for relevant context ──────────────────
     rag_hits = rag_search(prompt, embed_model, coll)
     top_hit  = rag_hits[0] if rag_hits else ""
     if top_hit:
         print("\nTop RAG hit:\n", top_hit, "\n")
 
+    # ── Step 2: Extract location information ────────────────────────
+    # Try explicit coordinates first
     coords = find_coords([top_hit, prompt])
 
+    # ── Step 3: Geocode city name if no coordinates found ───────────
     async with Client(MCP_ENDPOINT) as mcp:
         if not coords:
             city_str = (
@@ -243,7 +296,9 @@ async def run(prompt: str) -> None:
         lat, lon = coords
         print(f"Using coordinates: {lat:.4f}, {lon:.4f}\n")
 
+        # ── Step 4: Get weather via MCP ─────────────────────────────────
         try:
+            w_raw = await mcp.call_tool("get_weather", {"lat": lat, "lon": lon})
         except ToolError as e:
             print(f"Error calling get_weather: {e}")
             return
@@ -265,19 +320,56 @@ async def run(prompt: str) -> None:
             print("Weather service did not return temperature data.")
             return
 
+        # ── Step 5: Convert temperature to Fahrenheit ───────────────────
         try:
+            tf_raw = await mcp.call_tool("convert_c_to_f", {"c": temp_c})
             temp_f = float(unwrap(tf_raw))
         except (ToolError, ValueError) as e:
             print(f"Temperature conversion failed: {e}")
             return
 
-        print(f"Weather: {cond}, {temp_f:.1f} °F\n")
+    # ── Step 6: Generate LLM summary (NEW in v2) ────────────────────
+    # Strip street address from RAG hit to avoid revealing exact locations
+    # Pattern: leading digits + word chars until first comma
+    safe_line = re.sub(r"\d+\s+\S+(?:\s+\S+)*,?\s*", "", top_hit, count=1).strip()
+
+    # Extract city/country portion (everything after first comma)
+    city_part = ", ".join(top_hit.split(",", 2)[1:]).strip() or "N/A"
+
+    llm = ChatOllama(
+        model="llama3.2",
+        temperature=0.2,
+        num_predict=150,
+        num_ctx=2048,
+        repeat_penalty=1.1,
+        top_k=10,
+        top_p=0.9,
+    )
+
+    system_msg = (
+        "You are a helpful business assistant. Provide a concise weather summary."
+    )
+
+    user_msg = (
+        f"Create a weather summary:\n"
+        f"• Office: {safe_line}\n"
+        f"• Location: {city_part}\n"
+        f"• Weather: {cond}, {temp_f:.1f} °F\n\n"
+        "Format: Office name + location, current weather, interesting fact about the city."
+    )
+
+    summary = llm.invoke([
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg}
+    ]).content.strip()
+
+    print(f"\n{summary}\n")
 
 # ╔══════════════════════════════════════════════════════════════════╗
 # ║ 6.  Interactive command-line interface                           ║
 # ╚══════════════════════════════════════════════════════════════════╝
 if __name__ == "__main__":
-    print("Office-aware weather agent. Type 'exit' to quit.\n")
+    print("Office-aware weather agent (v2 with LLM summaries). Type 'exit' to quit.\n")
     while True:
         prompt = input("Prompt: ").strip()
         if prompt.lower() == "exit":
